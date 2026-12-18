@@ -1,6 +1,7 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+import os
 
 // MARK: - Model
 
@@ -16,16 +17,29 @@ final class BrightnessModel: ObservableObject {
     }
 
     @Published var screens: [Screen] = []
+    /// The "All displays" slider. It has its own value and moves only when you drag it,
+    /// so changing one display never moves it.
+    @Published var master: Double = 1
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
 
+    private let log = Logger(subsystem: "com.mabera.BrightnessBar", category: "brightness")
     private var ddc: [CGDirectDisplayID: DDCService] = [:]
     private var lastWrite: [CGDirectDisplayID: Date] = [:]
+    private var pendingReload: DispatchWorkItem?
+    private var masterInitialized = false
 
-    var average: Double {
-        screens.isEmpty ? 0 : screens.map(\.value).reduce(0, +) / Double(screens.count)
+    /// Coalesces bursts of display-change notifications and gives a newly connected
+    /// monitor time to finish waking before it is probed over DDC.
+    func scheduleReload(after delay: TimeInterval = 1.5, retryMissing: Bool = true) {
+        pendingReload?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.reload(retryMissing: retryMissing) }
+        }
+        pendingReload = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    func reload() {
+    func reload(retryMissing: Bool = true) {
         var count: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &count)
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
@@ -41,11 +55,33 @@ final class BrightnessModel: ObservableObject {
                 return Screen(id: id, name: Self.name(for: id) ?? "Built-in Display", kind: .builtIn,
                               value: BuiltInBrightness.get(id) ?? 1)
             }
+            // Start as DDC whenever a service exists; only repeated failed reads demote it.
             let kind: Kind = ddc[id] != nil ? .ddc : .software
             return Screen(id: id, name: Self.name(for: id) ?? "External Display", kind: kind,
                           value: previous[id]?.value ?? 1)
         }
-        refreshExternal(force: true)
+        log.info("reload: \(self.screens.map { "\($0.id) \($0.name) \(String(describing: $0.kind))" }.joined(separator: ", "), privacy: .public)")
+
+        // A display that left software mode keeps its dimmed gamma unless it is reset.
+        let leftSoftware = previous.values.contains { old in
+            old.kind == .software && screens.first(where: { $0.id == old.id })?.kind != .software
+        }
+        if leftSoftware { reapplySoftwareDimming() }
+
+        if !masterInitialized, !screens.isEmpty {
+            masterInitialized = true
+            // Start the "All displays" slider at the average once the first DDC reads are in.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                self.master = self.screens.map(\.value).reduce(0, +) / Double(max(self.screens.count, 1))
+            }
+        }
+
+        for screen in screens where screen.kind == .ddc { probe(screen.id, attemptsLeft: 4, demoteOnFailure: true) }
+
+        // A monitor that was just plugged in may not have its DDC service registered yet.
+        if retryMissing, externals.contains(where: { ddc[$0] == nil }) {
+            scheduleReload(after: 3, retryMissing: false)
+        }
     }
 
     /// Re-reads values the user may have changed elsewhere (brightness keys, monitor buttons).
@@ -53,23 +89,30 @@ final class BrightnessModel: ObservableObject {
         for i in screens.indices where screens[i].kind == .builtIn {
             if let v = BuiltInBrightness.get(screens[i].id) { screens[i].value = v }
         }
-        refreshExternal(force: false)
+        for screen in screens where screen.kind == .ddc {
+            if let last = lastWrite[screen.id], Date().timeIntervalSince(last) < 3 { continue }
+            probe(screen.id, attemptsLeft: 1, demoteOnFailure: false)
+        }
     }
 
-    private func refreshExternal(force: Bool) {
-        for screen in screens where screen.kind == .ddc {
-            guard let service = ddc[screen.id] else { continue }
-            if !force, let last = lastWrite[screen.id], Date().timeIntervalSince(last) < 3 { continue }
-            let id = screen.id
-            service.readBrightness { reading in
-                DispatchQueue.main.async {
-                    guard let index = self.screens.firstIndex(where: { $0.id == id }) else { return }
-                    if let reading {
-                        self.screens[index].value = Double(reading.current) / Double(reading.max)
-                    } else if force {
-                        // Monitor did not answer DDC: fall back to dimming the picture.
-                        self.screens[index].kind = .software
+    /// Reads a DDC display's brightness. After a reload it retries, a second apart, before
+    /// deciding the monitor has no DDC and falling back to software dimming.
+    private func probe(_ id: CGDirectDisplayID, attemptsLeft: Int, demoteOnFailure: Bool) {
+        guard let service = ddc[id] else { return }
+        service.readBrightness { reading in
+            DispatchQueue.main.async {
+                guard let index = self.screens.firstIndex(where: { $0.id == id }),
+                      self.screens[index].kind == .ddc, self.ddc[id] === service else { return }
+                if let reading {
+                    if let last = self.lastWrite[id], Date().timeIntervalSince(last) < 3 { return }
+                    self.screens[index].value = Double(reading.current) / Double(reading.max)
+                } else if attemptsLeft > 1 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                        self.probe(id, attemptsLeft: attemptsLeft - 1, demoteOnFailure: demoteOnFailure)
                     }
+                } else if demoteOnFailure {
+                    self.log.error("display \(id) did not answer DDC; using software dimming")
+                    self.screens[index].kind = .software
                 }
             }
         }
@@ -88,7 +131,17 @@ final class BrightnessModel: ObservableObject {
     }
 
     func setAll(to value: Double) {
+        master = value
+        log.debug("set all to \(value)")
         for screen in screens { set(screen.id, to: value) }
+    }
+
+    /// Resets every display's gamma, then dims again only the displays still in software mode.
+    private func reapplySoftwareDimming() {
+        GammaDimmer.restoreAll()
+        for screen in screens where screen.kind == .software && screen.value < 1 {
+            GammaDimmer.set(screen.id, screen.value)
+        }
     }
 
     func setLaunchAtLogin(_ on: Bool) {
@@ -156,7 +209,7 @@ struct PanelView: View {
 
             if model.screens.count > 1 {
                 BrightnessRow(icon: "rectangle.on.rectangle", title: "All displays", subtitle: nil,
-                              value: model.average) { model.setAll(to: $0) }
+                              value: model.master) { model.setAll(to: $0) }
                 Divider()
             }
 
@@ -205,7 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "sun.max.fill", accessibilityDescription: "Brightness")
+            button.image = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: "Brightness")
             button.action = #selector(togglePopover)
             button.target = self
         }
@@ -216,7 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.model.reload() }
+            MainActor.assumeIsolated { self?.model.scheduleReload() }
         }
     }
 

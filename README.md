@@ -19,8 +19,8 @@ A small macOS menu bar app that controls brightness on your Mac's built-in displ
 ## Build and install
 
 ```bash
-git clone https://github.com/mabera96/BrightnessBar.git
-cd BrightnessBar
+git clone https://github.com/mabera96/Monitor-Brightness-Bar.git
+cd Monitor-Brightness-Bar
 ./build.sh            # builds build/BrightnessBar.app
 ./build.sh --install  # builds, copies to /Applications, and launches it
 ```
@@ -28,6 +28,15 @@ cd BrightnessBar
 The app is ad-hoc signed. It runs from your own build without extra steps.
 
 The brightness-key feature needs Accessibility permission (System Settings → Privacy & Security → Accessibility). macOS asks the first time. An ad-hoc signature changes with every build, so after you rebuild, remove BrightnessBar from that list and allow it again.
+
+## Checking it after a macOS update
+
+```bash
+./selftest.sh               # run every check
+./selftest.sh --if-updated  # run only if macOS changed since the last passing run
+```
+
+The self-test builds the app, checks the built-in display and each monitor's DDC connection by writing the level each display already has (so nothing visibly changes), checks brightness-key decoding, and confirms the installed app launches. A run with a monitor unplugged is marked incomplete, so the next run tries again.
 
 ## How it works
 

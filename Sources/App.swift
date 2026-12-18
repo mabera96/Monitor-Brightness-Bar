@@ -21,6 +21,12 @@ final class BrightnessModel: ObservableObject {
     /// so changing one display never moves it.
     @Published var master: Double = 1
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+    /// Brightness keys adjust whichever display the mouse is on.
+    @Published var keysFollowMouse = UserDefaults.standard.object(forKey: "keysFollowMouse") as? Bool ?? true
+    @Published private(set) var keysActive = false
+
+    private let keys = BrightnessKeys()
+    private let hud = BrightnessHUD()
 
     private let log = Logger(subsystem: "com.mabera.BrightnessBar", category: "brightness")
     private var ddc: [CGDirectDisplayID: DDCService] = [:]
@@ -144,6 +150,55 @@ final class BrightnessModel: ObservableObject {
         }
     }
 
+    // MARK: Brightness keys
+
+    func startKeys() {
+        keys.onStep = { [weak self] id, up, fine in self?.step(id, up: up, fine: fine) ?? false }
+        keys.onBuiltInKey = { [weak self] in
+            // macOS changed the built-in display; pick up the new level for the panel.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self?.refreshBuiltIn() }
+        }
+        keys.onStateChange = { [weak self] in
+            guard let self else { return }
+            self.keysActive = self.keys.isRunning
+        }
+        if keysFollowMouse { keys.start(prompt: true) }
+    }
+
+    func setKeysFollowMouse(_ on: Bool) {
+        keysFollowMouse = on
+        UserDefaults.standard.set(on, forKey: "keysFollowMouse")
+        if on { keys.start(prompt: true) } else { keys.stop() }
+    }
+
+    func openAccessibilitySettings() {
+        keys.start(prompt: true)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// One brightness-key press on an external display: 16 steps, or 64 with Option-Shift,
+    /// snapped to the step grid the way macOS does for the built-in display.
+    func step(_ id: CGDirectDisplayID, up: Bool, fine: Bool) -> Bool {
+        guard let screen = screens.first(where: { $0.id == id }), screen.kind != .builtIn else { return false }
+        let size = fine ? 1.0 / 64 : 1.0 / 16
+        // Snap to the grid, but always move by at least half a step.
+        let target = up
+            ? floor((screen.value + 1.5 * size) / size) * size
+            : ceil((screen.value - 1.5 * size) / size) * size
+        set(id, to: target)
+        let value = screens.first(where: { $0.id == id })?.value ?? target
+        hud.show(value: value, name: screen.name, on: id)
+        return true
+    }
+
+    private func refreshBuiltIn() {
+        for i in screens.indices where screens[i].kind == .builtIn {
+            if let v = BuiltInBrightness.get(screens[i].id) { screens[i].value = v }
+        }
+    }
+
     func setLaunchAtLogin(_ on: Bool) {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -228,6 +283,28 @@ struct PanelView: View {
 
             Divider()
 
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Brightness keys follow the mouse")
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { model.keysFollowMouse },
+                        set: { model.setKeysFollowMouse($0) }))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                }
+                if model.keysFollowMouse && !model.keysActive {
+                    HStack(spacing: 6) {
+                        Text("Needs Accessibility permission.").foregroundStyle(.secondary)
+                        Button("Open Settings") { model.openAccessibilitySettings() }
+                            .buttonStyle(.link)
+                    }
+                    .font(.system(size: 11))
+                }
+            }
+            .font(.system(size: 12))
+
             HStack {
                 Toggle("Open at login", isOn: Binding(
                     get: { model.launchAtLogin },
@@ -255,6 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.reload()
+        model.startKeys()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
